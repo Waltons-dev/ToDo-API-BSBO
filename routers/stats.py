@@ -1,10 +1,11 @@
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, case, column, text
-from models import Task
+from sqlalchemy import select, func, case
+from models import Task, User, UserRole
 from database import get_async_session
 from datetime import datetime, timezone
 from schemas import TimingStatsResponse
+from dependencies import get_current_user
 
 
 router = APIRouter(
@@ -13,17 +14,33 @@ router = APIRouter(
 )
 
 
+# GET TASKS STATS
 @router.get("/", response_model=dict)
-async def get_tasks_stats(db: AsyncSession = Depends(get_async_session)) -> dict:
+async def get_tasks_stats(
+    db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(get_current_user)
+) -> dict:
+    # Фильтрация задач по пользователю
+    query = select(Task)
+
+    if current_user.role != UserRole.ADMIN:
+        query = query.where(Task.user_id == current_user.id)
+
     # Общее количество задач
-    total_result = await db.execute(select(func.count(Task.id)))
+    total_result = await db.execute(
+        select(func.count(Task.id)).where(
+            Task.id.in_(query.with_only_columns(Task.id))
+        )
+    )
     total_tasks = total_result.scalar()
 
-    # Подсчет по квадрантам (одним запросом)
+    # Подсчет по квадрантам
     quadrant_result = await db.execute(
         select(
             Task.quadrant,
             func.count(Task.id).label('count')
+        ).where(
+            Task.id.in_(query.with_only_columns(Task.id))
         ).group_by(Task.quadrant)
     )
 
@@ -32,11 +49,13 @@ async def get_tasks_stats(db: AsyncSession = Depends(get_async_session)) -> dict
     for row in quadrant_result:
         by_quadrant[row.quadrant] = row.count
 
-    # Подсчет по статусу (одним запросом)
+    # Подсчет по статусу
     status_result = await db.execute(
         select(
             func.count(case((Task.completed == True, 1))).label('completed'),
             func.count(case((Task.completed == False, 1))).label('pending')
+        ).where(
+            Task.id.in_(query.with_only_columns(Task.id))
         )
     )
 
@@ -54,11 +73,13 @@ async def get_tasks_stats(db: AsyncSession = Depends(get_async_session)) -> dict
     }
 
 
+# GET DEADLINE STATS
 @router.get("/timing", response_model=TimingStatsResponse)
 async def get_deadline_stats(
-    db: AsyncSession = Depends(get_async_session)
+    db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(get_current_user)
 ) -> TimingStatsResponse:
-    now_utc = datetime.now(timezone.utc)  # Получаем текущее время в UTC для сравнения с дедлайнами
+    now_utc = datetime.now(timezone.utc)
 
     statement = select(
         func.sum(
@@ -86,6 +107,10 @@ async def get_deadline_stats(
             )
         ).label("overdue_pending"),
     ).select_from(Task)
+
+    # Фильтрация по владельцу
+    if current_user.role != UserRole.ADMIN:
+        statement = statement.where(Task.user_id == current_user.id)
 
     result = await db.execute(statement)
     stats_row = result.one()
